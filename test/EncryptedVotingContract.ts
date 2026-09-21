@@ -33,16 +33,11 @@ async function castVote(
     .add8(candidateIndex)
     .encrypt();
 
-  const tx = await votingContract
-    .connect(voter)
-    .vote(encryptedChoice.handles[0], encryptedChoice.inputProof);
+  const tx = await votingContract.connect(voter).vote(encryptedChoice.handles[0], encryptedChoice.inputProof);
   await tx.wait();
 }
 
-async function decryptTally(
-  votingContract: EncryptedVotingContract,
-  candidateIndex: number,
-): Promise<bigint> {
+async function decryptTally(votingContract: EncryptedVotingContract, candidateIndex: number): Promise<bigint> {
   const encryptedTally = await votingContract.getTally(candidateIndex);
   if (encryptedTally === ethers.ZeroHash) {
     return 0n;
@@ -82,10 +77,9 @@ describe("EncryptedVotingContract", function () {
   });
 
   it("only the owner can register voters", async function () {
-    await expect(votingContract.connect(signers.alice).registerVoter(signers.alice.address)).to.be.revertedWithCustomError(
-      votingContract,
-      "NotOwner",
-    );
+    await expect(
+      votingContract.connect(signers.alice).registerVoter(signers.alice.address),
+    ).to.be.revertedWithCustomError(votingContract, "NotOwner");
   });
 
   it("rejects votes before voting starts", async function () {
