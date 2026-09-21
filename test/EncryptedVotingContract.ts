@@ -61,7 +61,7 @@ describe("EncryptedVotingContract", function () {
       deployer: ethSigners[0],
       alice: ethSigners[1],
       bob: ethSigners[2],
-      carol: ethSigners[3],npm install --save-dev @types/mocha @types/chai
+      carol: ethSigners[3],
       outsider: ethSigners[4],
     };
   });
