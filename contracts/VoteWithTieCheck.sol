@@ -131,6 +131,7 @@ contract TieCheckVote is ZamaEthereumConfig {
         if (block.timestamp <= voteDeadline) revert DeadlineNotReached();
 
         status = Status.ReadyToFinalize;
+        _makeTalliesPubliclyDecryptable();
         emit ReadyToFinalize();
     }
 
@@ -153,7 +154,17 @@ contract TieCheckVote is ZamaEthereumConfig {
             emit VotingExtended(voteDeadline, msg.sender);
         } else {
             status = Status.ReadyToFinalize;
+            _makeTalliesPubliclyDecryptable();
             emit ReadyToFinalize();
+        }
+    }
+
+    /// @notice Grants public decryptability to every candidate tally, once voting is
+    ///         genuinely cleared to finalize (no pending tie).
+    function _makeTalliesPubliclyDecryptable() private {
+        uint256 length = _tallies.length;
+        for (uint256 i = 0; i < length; i++) {
+            FHE.makePubliclyDecryptable(_tallies[i]);
         }
     }
 
@@ -167,10 +178,15 @@ contract TieCheckVote is ZamaEthereumConfig {
 
         uint256 length = _tallies.length;
         bytes32[] memory handles = new bytes32[](length);
+        // Each cleartext is ABI-encoded on its own and concatenated, matching how the KMS
+        // signs a batch of decrypted handles — NOT a single `abi.encode` of the whole array,
+        // which would prepend an offset/length word and break signature verification.
+        bytes memory abiEncodedCleartexts;
         for (uint256 i = 0; i < length; i++) {
             handles[i] = FHE.toBytes32(_tallies[i]);
+            abiEncodedCleartexts = bytes.concat(abiEncodedCleartexts, abi.encode(decryptedTallies[i]));
         }
-        FHE.checkSignatures(handles, abi.encode(decryptedTallies), decryptionProof);
+        FHE.checkSignatures(handles, abiEncodedCleartexts, decryptionProof);
 
         for (uint256 i = 0; i < length; i++) {
             finalTallies.push(decryptedTallies[i]);

@@ -4,12 +4,8 @@ pragma solidity ^0.8.24;
 import {FHE, ebool, euint8, euint32, externalEuint8} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 
-/// @title A decentralized confidential voting contract using FHEVM, with tie-triggered extension
+/// @title A decentralized confidential voting contract using FHEVM
 /// @notice No owner and no privileged account. Anyone can vote once before the deadline.
-///         After the deadline, anyone can trigger a tie check across all candidate pairs.
-///         Only a single encrypted boolean ("is there any tie at all?") is ever decrypted
-///         to make that decision — individual vote counts are never exposed unless voting
-///         has genuinely concluded with no tie.
 contract Voting is ZamaEthereumConfig {
     error InvalidCandidateCount();
     error InvalidCandidateIndex();
