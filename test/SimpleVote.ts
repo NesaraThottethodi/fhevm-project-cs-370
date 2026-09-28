@@ -10,6 +10,8 @@ type Signers = {
   alice: HardhatEthersSigner;
   bob: HardhatEthersSigner;
   carol: HardhatEthersSigner;
+  david: HardhatEthersSigner;
+  eve: HardhatEthersSigner;
 };
 
 const CANDIDATES = ["Alice", "Bob", "Carol"];
@@ -55,6 +57,8 @@ describe("SimpleVote", function () {
       alice: ethSigners[1],
       bob: ethSigners[2],
       carol: ethSigners[3],
+      david: ethSigners[4],
+      eve: ethSigners[5],
     };
   });
 
@@ -147,12 +151,14 @@ describe("SimpleVote", function () {
     await castVote(votingContract, votingContractAddress, signers.alice, 0);
     await castVote(votingContract, votingContractAddress, signers.bob, 0);
     await castVote(votingContract, votingContractAddress, signers.carol, 1);
+    await castVote(votingContract, votingContractAddress, signers.david, 2);
+    await castVote(votingContract, votingContractAddress, signers.eve, 0);
 
     await votingContract.endVoting();
 
-    expect(await decryptResult(votingContract, 0)).to.eq(2n);
+    expect(await decryptResult(votingContract, 0)).to.eq(3n);
     expect(await decryptResult(votingContract, 1)).to.eq(1n);
-    expect(await decryptResult(votingContract, 2)).to.eq(0n);
+    expect(await decryptResult(votingContract, 2)).to.eq(1n);
   });
 
   it("rejects reading results before voting has ended", async function () {
