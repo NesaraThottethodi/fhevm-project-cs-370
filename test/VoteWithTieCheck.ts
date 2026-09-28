@@ -103,7 +103,7 @@ describe("VoteWithTieCheck", function () {
       expect(await votingContract.getCandidates()).to.deep.eq(CANDIDATES);
       expect(await votingContract.numCandidates()).to.eq(CANDIDATES.length);
       expect(await votingContract.status()).to.eq(Status.Open);
-      expect(await votingContract.tieCheckEnabled()).to.eq(true);
+      expect(await votingContract.TIE_CHECK_ENABLED()).to.eq(true);
       expect(await votingContract.extensionsUsed()).to.eq(0);
       expect(await votingContract.isVotingOpen()).to.eq(true);
     });

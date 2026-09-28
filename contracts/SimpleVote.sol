@@ -5,6 +5,7 @@ import {FHE, ebool, euint8, euint32, externalEuint8} from "@fhevm/solidity/lib/F
 import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 
 /// @title A decentralized confidential voting contract using FHEVM
+/// @author fhevm-hardhat-template
 /// @notice No owner and no privileged account. Anyone can vote once before the deadline.
 contract Voting is ZamaEthereumConfig {
     error InvalidCandidateCount();
@@ -15,22 +16,31 @@ contract Voting is ZamaEthereumConfig {
     error DeadlineNotReached();
     error WrongStatus();
 
+    /// @notice The full list of candidate names, in tally order.
     string[] public candidates;
+    /// @notice The timestamp after which voting is closed.
     uint256 public voteDeadline;
+    /// @notice Whether voting has been closed.
     bool public votingEnded;
 
-    mapping(address => bool) public hasVoted;
+    /// @notice Whether an address has already cast its vote.
+    mapping(address voter => bool voted) public hasVoted;
 
     euint32[] private _tallies;
 
-    event VotingStarted(uint256 deadline);
+    /// @notice Emitted when this election is deployed.
+    /// @param deadline The timestamp after which voting closes.
+    event VotingStarted(uint256 indexed deadline);
+    /// @notice Emitted when a voter casts their ballot.
+    /// @param voter The address that voted.
     event VoteCast(address indexed voter);
+    /// @notice Emitted when voting closes and tallies become publicly decryptable.
+    /// @param closer The address that closed voting.
     event VotingEnded(address indexed closer);
 
+    /// @notice Deploys a new election with the given candidates, open for `votingDurationSeconds`.
     /// @param candidateNames The list of candidates competing in this election.
     /// @param votingDurationSeconds How long voting stays open, starting now.
-    ///        for this election. When false, voting simply ends at the deadline and
-    ///        `requestTieCheck`/`resolveTieCheck` are disabled entirely.
     /// @dev Capped at 255 candidates so a single-byte encrypted choice (euint8) can address any of them.
     constructor(string[] memory candidateNames, uint256 votingDurationSeconds) {
         if (candidateNames.length == 0 || candidateNames.length > 255) revert InvalidCandidateCount();
@@ -38,7 +48,7 @@ contract Voting is ZamaEthereumConfig {
         candidates = candidateNames;
         voteDeadline = block.timestamp + votingDurationSeconds;
 
-        for (uint256 i = 0; i < candidateNames.length; i++) {
+        for (uint256 i = 0; i < candidateNames.length; ++i) {
             _tallies.push(FHE.asEuint32(0));
             FHE.allowThis(_tallies[i]);
         }
@@ -62,7 +72,7 @@ contract Voting is ZamaEthereumConfig {
         euint8 choice = FHE.fromExternal(encryptedChoice, inputProof);
 
         uint256 length = _tallies.length;
-        for (uint256 i = 0; i < length; i++) {
+        for (uint256 i = 0; i < length; ++i) {
             ebool matchesCandidate = FHE.eq(choice, uint8(i));
             euint32 increment = FHE.asEuint32(matchesCandidate);
             _tallies[i] = FHE.add(_tallies[i], increment);
@@ -78,28 +88,35 @@ contract Voting is ZamaEthereumConfig {
         votingEnded = true;
 
         uint256 length = _tallies.length;
-        for (uint256 i = 0; i < length; i++) {
+        for (uint256 i = 0; i < length; ++i) {
             FHE.makePubliclyDecryptable(_tallies[i]);
         }
 
         emit VotingEnded(msg.sender);
     }
 
+    /// @notice Returns the encrypted tally handle for a candidate.
+    /// @param candidateIndex The candidate to fetch the tally for.
+    /// @dev Only meaningful once `endVoting` has been called; the handle can then be decrypted
+    /// by anyone through the FHEVM relayer's public decryption flow.
     function getResult(uint256 candidateIndex) external view returns (euint32) {
         if (!votingEnded) revert VotingStillOpen();
-        if (candidateIndex >= _tallies.length) revert InvalidCandidateIndex();
+        if (!(candidateIndex < _tallies.length)) revert InvalidCandidateIndex();
         return _tallies[candidateIndex];
     }
 
+    /// @notice Returns the full list of candidate names.
     function getCandidates() external view returns (string[] memory) {
         return candidates;
     }
 
+    /// @notice Returns the number of candidates in this election.
     function numCandidates() external view returns (uint256) {
         return candidates.length;
     }
 
+    /// @notice Whether voting is currently open (not yet ended, and before the deadline).
     function isVotingOpen() external view returns (bool) {
-        return !votingEnded && block.timestamp <= voteDeadline;
+        return !votingEnded && !(block.timestamp > voteDeadline);
     }
 }
