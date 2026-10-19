@@ -3,6 +3,8 @@ pragma solidity ^0.8.24;
 
 import {FHE, ebool, euint8, euint32, externalEuint8} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
+// Gas-profiling instrumentation for vote() is currently commented out (import and console.log calls below).
+// import {console} from "hardhat/console.sol";
 
 /// @title A decentralized confidential voting contract using FHEVM
 /// @author fhevm-hardhat-template
@@ -67,17 +69,35 @@ contract Voting is ZamaEthereumConfig {
         if (block.timestamp > voteDeadline) revert VotingIsOver();
         if (hasVoted[msg.sender]) revert AlreadyVoted();
 
+        // uint256 checkpoint = gasleft();
+
         hasVoted[msg.sender] = true;
+        // console.log("vote: hasVoted write gasUsed", checkpoint - gasleft());
+        // checkpoint = gasleft();
 
         euint8 choice = FHE.fromExternal(encryptedChoice, inputProof);
+        // console.log("vote: FHE.fromExternal gasUsed", checkpoint - gasleft());
 
         uint256 length = _tallies.length;
+        // uint256 loopStart = gasleft();
         for (uint256 i = 0; i < length; ++i) {
+            // checkpoint = gasleft();
             ebool matchesCandidate = FHE.eq(choice, uint8(i));
+            // console.log("vote: candidate FHE.eq gasUsed", i, checkpoint - gasleft());
+
+            // checkpoint = gasleft();
             euint32 increment = FHE.asEuint32(matchesCandidate);
+            // console.log("vote: candidate FHE.asEuint32 gasUsed", i, checkpoint - gasleft());
+
+            // checkpoint = gasleft();
             _tallies[i] = FHE.add(_tallies[i], increment);
+            // console.log("vote: candidate FHE.add gasUsed", i, checkpoint - gasleft());
+
+            // checkpoint = gasleft();
             FHE.allowThis(_tallies[i]);
+            // console.log("vote: candidate FHE.allowThis gasUsed", i, checkpoint - gasleft());
         }
+        // console.log("vote: full candidate loop gasUsed", loopStart - gasleft());
 
         emit VoteCast(msg.sender);
     }
