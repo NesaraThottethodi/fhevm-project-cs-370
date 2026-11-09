@@ -1,0 +1,24 @@
++Group = "GRAD"
++Project = "OTHER"
++ProjectDescription = "gossip protocol simulation over the GossipVoting contract (FHEVM hardhat mock)"
+
+universe     = vanilla
+executable   = /bin/sh
+# $(Process) selects the parameter set; see the grid in run_gossip.sh.
+# 4 node counts x 3 fanouts x 2 bandwidths = 24 jobs.
+arguments    = condor/run_gossip.sh $(Process)
+initialdir   = /u/nthottet/fhevm-hardhat-template
+
+requirements = InMastodon
+request_cpus = 1
+request_memory = 4 GB
+
+getenv       = False
+should_transfer_files = NO
+
+output = condor/logs/gossip.$(Cluster).$(Process).out
+error  = condor/logs/gossip.$(Cluster).$(Process).err
+log    = condor/logs/gossip.log
+
+Notification = Error
+Queue 24

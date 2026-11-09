@@ -7,7 +7,7 @@ executable   = /bin/sh
 # Voters PER JOB. Total voters = this number x the Queue count at the bottom.
 # (~35 votes/s per job (7 votes/s on condor) that is roughly 10 minutes.)
 
-arguments    = condor/run_stress.sh 5000
+arguments    = condor/run_stress.sh 10000
 initialdir   = /u/nthottet/fhevm-hardhat-template
 
 requirements = InMastodon
@@ -21,6 +21,6 @@ output = condor/logs/stress.$(Cluster).$(Process).out
 error  = condor/logs/stress.$(Cluster).$(Process).err
 log    = condor/logs/stress.log
 
-# One email per job would be 50 emails, so only email on errors.
+# Only email on errors.
 Notification = Error
-Queue 200
+Queue 100

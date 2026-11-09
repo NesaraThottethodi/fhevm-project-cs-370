@@ -125,6 +125,7 @@ describe("Vote stress test", function () {
       this.skip();
     }
 
+    const testStart = Date.now();
     const { votingContract, votingContractAddress } = await deployFixture();
     const expectedTally = new Array<number>(CANDIDATES.length).fill(0);
 
@@ -178,5 +179,19 @@ describe("Vote stress test", function () {
       const decrypted = await decryptResult(votingContract, i);
       expect(decrypted).to.eq(BigInt(expectedTally[i]));
     }
+
+    const voteLoopSec = (Date.now() - startedAt) / 1000;
+    const totalSec = (Date.now() - testStart) / 1000;
+    const result = {
+      voters: VOTER_COUNT,
+      concurrency: CONCURRENCY,
+      candidates: CANDIDATES.length,
+      voteLoopSec: Number(voteLoopSec.toFixed(2)),
+      votesPerSec: Number((VOTER_COUNT / voteLoopSec).toFixed(2)),
+      totalSec: Number(totalSec.toFixed(2)),
+      tally: expectedTally,
+      tallyOk: true,
+    };
+    console.log(`RESULT ${JSON.stringify(result)}`);
   });
 });
