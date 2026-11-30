@@ -3,118 +3,79 @@ import { GossipVoting, GossipVoting__factory } from "../types";
 import { expect } from "chai";
 import { FhevmType } from "@fhevm/hardhat-plugin";
 import { Ballot, ballotWireBytes, makeBallot } from "./utils/gossipBallot";
+import { GossipsubParams, GossipsubTopic, Heap, rng, SharedLink } from "./utils/gossipsubSim";
 
 /**
- * Gossip simulation over the real GossipVoting contract. Every simulated node is a voter holding one
- * real encrypted, signed ballot (see contracts/GossipVote.sol for why a collector is needed).
- * Nodes spread ballots by push-pull gossip until every node holds every ballot; node 0 is the
- * collector, and once it has gathered all ballots it submits them to the contract, ends voting and
- * the decrypted tally is checked against the expected result.
+ * Gossip simulation over the real GossipVoting contract, modeling real Ethereum's split
+ * networking stack: an execution-layer "transaction gossip" network (individual encrypted
+ * ballots, like mempool tx propagation) and a consensus-layer "block gossip" network (one
+ * proposer bundles gathered ballots into a single "block" message and propagates THAT
+ * separately). The handoff between them is a free, instant "local RPC" call, exactly like real
+ * execution<->consensus client communication -- no network cost, no queuing.
  *
- * Time is the combined effect of computation, bandwidth, latency and loss:
- *  - gossip phase, on a virtual clock. Computation is MEASURED from real operations (creating +
- *    signing one ballot; verifying one signature). Bandwidth is MODELED: each message has a real byte
- *    size, leaves through the sender's serialized uplink (bytes / uplink bandwidth), travels for one
- *    link latency (a base delay plus random jitter), then is serialized through the receiver's own
- *    downlink (bytes / downlink bandwidth) queued behind whatever else that receiver is already
- *    downloading. A node processes received ballots one at a time, so processing queues up on top of
- *    that as well. Each hop can also be lost in transit (GOSSIP_LOSS_RATE): a lost message still
- *    costs the sender's uplink time (it was genuinely transmitted) but never reaches the receiver and
- *    triggers no further step. There is no per-message retry -- recovery comes from the next
- *    GOSSIP_INTERVAL_MS tick picking a (possibly different) random peer and trying the exchange
- *    again, exactly how real anti-entropy gossip tolerates loss without ARQ/ACK machinery.
- *  - tally phase, in real time: the collector submits every ballot through the real contract.
- *  - end-to-end = time the collector finished gathering + real time to tally on the contract.
+ * Both networks run real libp2p gossipsub v1 (see test/utils/gossipsubSim.ts): each node
+ * maintains a bounded-degree mesh per topic, eagerly floods newly-seen full messages to its
+ * current mesh peers, and periodically (every heartbeat) grafts/prunes its mesh and gossips
+ * message-id-only IHAVE announcements to non-mesh peers (answered with IWANT when something's
+ * missing). The two networks have INDEPENDENT mesh topologies but SHARE one physical per-node
+ * uplink/downlink budget -- a busy tx-gossip mempool can genuinely crowd out block propagation on
+ * the same machine's NIC, which is exactly what `txQueueWaitMsPerNode`/`blockQueueWaitMsPerNode`
+ * in the RESULT line are meant to surface.
  *
- * Exchange between A (initiator) and B (peer), every GOSSIP_INTERVAL_MS per node:
- *   1. A -> B : bitmap digest of the ballots A knows
- *   2. B -> A : the ballots A is missing + a request for the ballots B is missing
- *   3. A -> B : the ballots B asked for
+ * Node 0 is the designated proposer (the `collector` the contract requires). Once it has gathered
+ * every ballot via tx-gossip, it bundles them into one block and originates it on the block-gossip
+ * network; the real on-chain phase (submit every ballot, end voting, verify the decrypted tally)
+ * proceeds immediately after that and does NOT wait for the rest of the network to receive the
+ * block -- matching how a real proposer's path to finality doesn't gate on block propagation to
+ * every peer.
  *
- * Parameters (env): GOSSIP_NODES, GOSSIP_FANOUT, GOSSIP_BANDWIDTH_BPS (bytes/s uplink per node),
- * GOSSIP_DOWNLINK_BPS (bytes/s downlink per node; defaults to the uplink value, i.e. symmetric),
- * GOSSIP_LATENCY_MS (base one-way link latency), GOSSIP_JITTER_MS (extra latency added uniformly at
- * random in [0, jitter], on top of the base latency, independently per hop), GOSSIP_LOSS_RATE
- * (probability in [0, 1] that any single hop is lost in transit), GOSSIP_INTERVAL_MS, GOSSIP_SEED,
- * GOSSIP_VERIFY_MS (overrides the measured per-ballot verification cost), GOSSIP_BALLOT_BYTES
- * (overrides the measured ballot wire size; the mock input proof is much smaller than a real ZK
- * proof, so set this to model a real network).
+ * Deliberate simplifications (see test/utils/gossipsubSim.ts's header for the engine-level ones):
+ * single proposer, single block, no slot/epoch rotation (matches the contract's single-election
+ * design); no peer churn/failure.
+ *
+ * Parameters (env): GOSSIP_NODES, GOSSIP_BANDWIDTH_BPS (bytes/s uplink per node, shared between
+ * both networks), GOSSIP_DOWNLINK_BPS (defaults to the uplink value), GOSSIP_LATENCY_MS,
+ * GOSSIP_JITTER_MS, GOSSIP_LOSS_RATE, GOSSIP_SEED, GOSSIP_MESH_D/_D_LOW/_D_HIGH/_D_LAZY (mesh
+ * degree bounds and lazy-gossip fanout), GOSSIP_GOSSIP_FACTOR, GOSSIP_HEARTBEAT_MS,
+ * GOSSIP_MESH_BOOTSTRAP ("grown" or "seeded"), GOSSIP_ID_BYTES/_CONTROL_OVERHEAD_BYTES/
+ * _GRAFT_PRUNE_BYTES (control-message sizing), GOSSIP_BLOCK_HEADER_BYTES,
+ * GOSSIP_MAX_CONNECTED_PEERS (defaults to a fully-connected overlay), GOSSIP_VERIFY_MS /
+ * GOSSIP_BALLOT_BYTES (override the measured per-ballot cost/size).
  * The last line printed is "RESULT {json}" so many runs can be aggregated.
  */
 
 const num = (k: string, d: number) => Number(process.env[k] ?? d);
 const NODES = num("GOSSIP_NODES", 100);
-const FANOUT = num("GOSSIP_FANOUT", 3);
-const BANDWIDTH = num("GOSSIP_BANDWIDTH_BPS", 1_000_000);
+const BANDWIDTH = num("GOSSIP_BANDWIDTH_BPS", 250_000);
 const DOWNLINK_BANDWIDTH = num("GOSSIP_DOWNLINK_BPS", BANDWIDTH);
 const LATENCY_MS = num("GOSSIP_LATENCY_MS", 50);
 const JITTER_MS = num("GOSSIP_JITTER_MS", 0);
 const LOSS_RATE = num("GOSSIP_LOSS_RATE", 0);
-const INTERVAL_MS = num("GOSSIP_INTERVAL_MS", 500);
 const SEED = num("GOSSIP_SEED", 1);
-const COLLECTOR = 0; // node 0 is the collector
+
+const MESH_D = num("GOSSIP_MESH_D", 6);
+const MESH_D_LOW = num("GOSSIP_MESH_D_LOW", 4);
+const MESH_D_HIGH = num("GOSSIP_MESH_D_HIGH", 12);
+const MESH_D_LAZY = num("GOSSIP_MESH_D_LAZY", 6);
+const GOSSIP_FACTOR = num("GOSSIP_GOSSIP_FACTOR", 0.25);
+const HEARTBEAT_MS = num("GOSSIP_HEARTBEAT_MS", 1000);
+const MESH_BOOTSTRAP: "seeded" | "grown" = process.env.GOSSIP_MESH_BOOTSTRAP === "seeded" ? "seeded" : "grown";
+const ID_BYTES = num("GOSSIP_ID_BYTES", 20);
+const CONTROL_OVERHEAD_BYTES = num("GOSSIP_CONTROL_OVERHEAD_BYTES", 8);
+const GRAFT_PRUNE_BYTES = num("GOSSIP_GRAFT_PRUNE_BYTES", 40);
+const BLOCK_HEADER_BYTES = num("GOSSIP_BLOCK_HEADER_BYTES", 500);
+const MAX_CONNECTED_PEERS = process.env.GOSSIP_MAX_CONNECTED_PEERS
+  ? num("GOSSIP_MAX_CONNECTED_PEERS", NODES - 1)
+  : undefined;
+
+const COLLECTOR = 0; // node 0 is the collector/proposer
+const BLOCK_ID = 0; // single block per run; its id space is independent of the tx topic's ids
 const CANDIDATES = ["Alice", "Bob", "Carol", "David", "Eve"];
-const IDS_BYTES_OVERHEAD = 8; // per-message header
 
-function rng(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Minimal binary min-heap of events keyed by virtual time (ms).
-type Ev = { t: number; seq: number; run: () => void };
-class Heap {
-  private a: Ev[] = [];
-  private seq = 0;
-  get size() {
-    return this.a.length;
-  }
-  push(t: number, run: () => void) {
-    const e = { t, seq: this.seq++, run };
-    const a = this.a;
-    a.push(e);
-    let i = a.length - 1;
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (this.less(a[p], a[i])) break;
-      [a[p], a[i]] = [a[i], a[p]];
-      i = p;
-    }
-  }
-  pop(): Ev {
-    const a = this.a;
-    const top = a[0];
-    const last = a.pop()!;
-    if (a.length) {
-      a[0] = last;
-      let i = 0;
-      for (;;) {
-        const l = 2 * i + 1;
-        const r = l + 1;
-        let m = i;
-        if (l < a.length && this.less(a[l], a[m])) m = l;
-        if (r < a.length && this.less(a[r], a[m])) m = r;
-        if (m === i) break;
-        [a[m], a[i]] = [a[i], a[m]];
-        i = m;
-      }
-    }
-    return top;
-  }
-  private less(x: Ev, y: Ev) {
-    return x.t < y.t || (x.t === y.t && x.seq < y.seq);
-  }
-}
-
-describe("Gossip simulation", function () {
+describe("Gossip simulation (gossipsub v1, two networks)", function () {
   this.timeout(0);
 
-  it(`gossips ${NODES} signed ballots and tallies them on GossipVoting (fanout ${FANOUT})`, async function () {
+  it(`gossips ${NODES} signed ballots over tx-gossip + block-gossip meshes and tallies them on GossipVoting`, async function () {
     if (!fhevm.isMock) this.skip();
 
     // ---- real setup: deploy, then create one real signed ballot per node ----
@@ -160,135 +121,114 @@ describe("Gossip simulation", function () {
         `verify=${measuredVerifyMs.toFixed(2)}ms ballot=${measuredBytes}B (modeled ${ballotBytes}B)`,
     );
 
-    const rand = rng(SEED);
-    const bytesPerMs = BANDWIDTH / 1000;
-    const downlinkBytesPerMs = DOWNLINK_BANDWIDTH / 1000;
-    const digestBytes = Math.ceil(NODES / 8) + IDS_BYTES_OVERHEAD;
-
-    const known = Array.from({ length: NODES }, () => new Uint8Array(NODES));
-    const pending = Array.from({ length: NODES }, () => new Uint8Array(NODES)); // queued for processing
-    const count = new Array<number>(NODES).fill(0);
-    const uplinkFree = new Array<number>(NODES).fill(0);
-    const downlinkFree = new Array<number>(NODES).fill(0);
-    const procFree = new Array<number>(NODES).fill(0);
-    let txBusyMs = 0; // summed over nodes: time spent serializing bytes onto the wire
-    let rxBusyMs = 0; // summed over nodes: time spent downloading bytes off the wire
-    let procBusyMs = 0; // summed over nodes: time spent applying ballots
-    let messages = 0;
-    let messagesDropped = 0;
-    let bytesSent = 0;
-    let complete = 0;
-    let doneAt = -1;
-    let collectorDoneAt = -1;
-    const milestones: Record<string, number> = {};
-
+    // ---- shared physical link + shared virtual clock, two independent gossipsub meshes ----
     const heap = new Heap();
+    const link = new SharedLink(NODES, {
+      uplinkBps: BANDWIDTH,
+      downlinkBps: DOWNLINK_BANDWIDTH,
+      latencyMs: LATENCY_MS,
+      jitterMs: JITTER_MS,
+      lossRate: LOSS_RATE,
+    });
 
-    // Send `bytes` from -> to, starting no earlier than `t`. The bytes first queue behind
-    // whatever `from` is already sending (its uplink), travel for one link latency (base +
-    // uniform random jitter), then queue again behind whatever `to` is already downloading (its
-    // downlink). With probability LOSS_RATE the message is lost after leaving the sender (it
-    // still cost uplink time, but never reaches `to`'s downlink or anything waiting on it).
-    // Returns the time `to` has the full message in hand, or null if it was lost.
-    const send = (t: number, from: number, to: number, bytes: number): number | null => {
-      const txStart = Math.max(t, uplinkFree[from]);
-      const txWire = bytes / bytesPerMs;
-      uplinkFree[from] = txStart + txWire;
-      txBusyMs += txWire;
-      messages += 1;
-      bytesSent += bytes;
-
-      if (rand() < LOSS_RATE) {
-        messagesDropped += 1;
-        return null;
-      }
-
-      const latency = LATENCY_MS + rand() * JITTER_MS;
-      const wireArrival = uplinkFree[from] + latency;
-      const rxStart = Math.max(wireArrival, downlinkFree[to]);
-      const rxWire = bytes / downlinkBytesPerMs;
-      downlinkFree[to] = rxStart + rxWire;
-      rxBusyMs += rxWire;
-      return downlinkFree[to];
+    const meshParams: GossipsubParams = {
+      d: MESH_D,
+      dLow: MESH_D_LOW,
+      dHigh: MESH_D_HIGH,
+      dLazy: MESH_D_LAZY,
+      gossipFactor: GOSSIP_FACTOR,
+      heartbeatMs: HEARTBEAT_MS,
+      idBytes: ID_BYTES,
+      controlOverheadBytes: CONTROL_OVERHEAD_BYTES,
+      graftPruneBytes: GRAFT_PRUNE_BYTES,
+      meshBootstrap: MESH_BOOTSTRAP,
+      maxConnectedPeers: MAX_CONNECTED_PEERS,
     };
 
-    // Node `n` receives ballot ids at time `t`; they become known once processed.
-    const receive = (t: number, n: number, ids: number[]) => {
-      const fresh = ids.filter((id) => !known[n][id] && !pending[n][id]);
-      if (fresh.length === 0) return;
-      for (const id of fresh) pending[n][id] = 1;
-      const start = Math.max(t, procFree[n]);
-      const cost = fresh.length * applyMs;
-      procFree[n] = start + cost;
-      procBusyMs += cost;
-      heap.push(procFree[n], () => {
-        for (const id of fresh) {
-          if (known[n][id]) continue;
-          known[n][id] = 1;
-          count[n] += 1;
-        }
-        if (count[n] === NODES) {
-          complete += 1;
-          if (n === COLLECTOR) collectorDoneAt = procFree[n];
-          for (const pct of [0.5, 0.9, 0.99]) {
-            const key = `t${pct * 100}`;
-            if (milestones[key] === undefined && complete >= Math.ceil(pct * NODES)) milestones[key] = procFree[n];
+    // A ballot is verified at most once, shared between both topics' processing-cost hooks: a
+    // node that first learns a ballot via the block doesn't re-pay a cost it already paid via
+    // tx-gossip, and vice versa.
+    const verified: Uint8Array[] = Array.from({ length: NODES }, () => new Uint8Array(NODES));
+    const allBallotIds = Array.from({ length: NODES }, (_, i) => i);
+
+    let collectorCount = 0;
+    let collectorGatheredMs = -1;
+
+    // Constructed before txTopic since txTopic's onFirstDelivered hook needs to reference it
+    // (the free local handoff); nothing about blockTopic depends on txTopic existing first.
+    const blockTopic = new GossipsubTopic<{ ballotIds: number[] }>({
+      name: "block",
+      nodeCount: NODES,
+      totalIds: 1,
+      params: meshParams,
+      link,
+      heap,
+      meshRng: rng(SEED * 19260817),
+      lossRng: rng(SEED * 22801763),
+      messageBytes: () => NODES * ballotBytes + BLOCK_HEADER_BYTES,
+      processCost: (nodeId, _id, meta) => {
+        let cost = 0;
+        for (const ballotId of meta.ballotIds) {
+          if (!verified[nodeId][ballotId]) {
+            verified[nodeId][ballotId] = 1;
+            cost += applyMs;
           }
-          if (complete === NODES) doneAt = procFree[n];
         }
-      });
-    };
+        return cost;
+      },
+    });
 
-    const missing = (have: Uint8Array, other: Uint8Array) => {
-      const out: number[] = [];
-      for (let i = 0; i < NODES; i++) if (have[i] && !other[i]) out.push(i);
-      return out;
-    };
+    const txTopic = new GossipsubTopic<null>({
+      name: "tx",
+      nodeCount: NODES,
+      totalIds: NODES,
+      params: meshParams,
+      link,
+      heap,
+      meshRng: rng(SEED * 104729),
+      lossRng: rng(SEED * 15485863),
+      messageBytes: () => ballotBytes,
+      processCost: (nodeId, id) => {
+        if (verified[nodeId][id]) return 0;
+        verified[nodeId][id] = 1;
+        return applyMs;
+      },
+      onFirstDelivered: (nodeId, _id, atMs) => {
+        if (nodeId !== COLLECTOR) return;
+        collectorCount += 1;
+        if (collectorCount === NODES) {
+          collectorGatheredMs = atMs;
+          // The local RPC handoff: free, instant, same virtual time.
+          blockTopic.originate(COLLECTOR, BLOCK_ID, { ballotIds: allBallotIds }, atMs);
+        }
+      },
+    });
 
-    // Each node creates its own ballot (real encryption cost), then starts gossiping.
+    txTopic.start(encryptMs);
+    blockTopic.start(0); // block-gossip mesh stays warm from t=0, like real beacon nodes, before any block exists
+
     for (let n = 0; n < NODES; n++) {
-      heap.push(encryptMs, () => {
-        known[n][n] = 1;
-        count[n] += 1;
-        if (NODES === 1) doneAt = encryptMs;
-      });
-    }
-
-    const tick = (n: number, t: number): void => {
-      if (complete === NODES) return;
-      for (let f = 0; f < FANOUT; f++) {
-        let peer = Math.floor(rand() * (NODES - 1));
-        if (peer >= n) peer += 1;
-        const digest = Uint8Array.from(known[n]); // snapshot of what n knows now
-        const tArrive1 = send(t, n, peer, digestBytes);
-        if (tArrive1 === null) continue; // lost; next tick will try a fresh exchange
-        heap.push(tArrive1, () => {
-          const now = tArrive1;
-          const toA = missing(known[peer], digest); // peer has, n lacks
-          const wantFromA = missing(digest, known[peer]); // n has, peer lacks
-          const tArrive2 = send(now, peer, n, digestBytes + toA.length * ballotBytes);
-          if (tArrive2 === null) return;
-          heap.push(tArrive2, () => {
-            receive(tArrive2, n, toA);
-            if (wantFromA.length === 0) return;
-            const tArrive3 = send(tArrive2, n, peer, IDS_BYTES_OVERHEAD + wantFromA.length * ballotBytes);
-            if (tArrive3 === null) return;
-            heap.push(tArrive3, () => receive(tArrive3, peer, wantFromA));
-          });
-        });
-      }
-      heap.push(t + INTERVAL_MS, () => tick(n, t + INTERVAL_MS));
-    };
-    for (let n = 0; n < NODES; n++) {
-      const phase = rand() * INTERVAL_MS;
-      heap.push(encryptMs + phase, () => tick(n, encryptMs + phase));
+      txTopic.originate(n, n, null, encryptMs);
     }
 
     const wallStart = performance.now();
-    while (heap.size > 0 && doneAt < 0) heap.pop().run();
+    while (heap.size > 0 && !(txTopic.hasConverged() && blockTopic.hasConverged())) heap.pop().run();
     const wallSec = (performance.now() - wallStart) / 1000;
 
-    if (doneAt < 0) throw new Error("gossip did not converge");
+    if (!txTopic.hasConverged()) throw new Error("tx-gossip did not converge");
+    if (!blockTopic.hasConverged()) throw new Error("block-gossip did not converge");
+
+    const txMetrics = txTopic.metrics();
+    const blockMetrics = blockTopic.metrics();
+
+    // Lightweight sanity check: mesh degree should stay within the configured bounds on average
+    // (loose bounds -- this is insurance against a broken GRAFT/PRUNE loop, not a precise spec check).
+    expect(txMetrics.avgMeshDegree).to.be.at.most(MESH_D_HIGH);
+    expect(blockMetrics.avgMeshDegree).to.be.at.most(MESH_D_HIGH);
+    if (NODES - 1 >= MESH_D_LOW) {
+      expect(txMetrics.avgMeshDegree).to.be.at.least(MESH_D_LOW * 0.5);
+      expect(blockMetrics.avgMeshDegree).to.be.at.least(MESH_D_LOW * 0.5);
+    }
 
     // ---- real tally: the collector submits every gathered ballot to the contract ----
     const tallyStart = performance.now();
@@ -305,47 +245,91 @@ describe("Gossip simulation", function () {
     }
 
     const result = {
+      protocol: "gossipsub-v1",
       nodes: NODES,
-      fanout: FANOUT,
       bandwidthBps: BANDWIDTH,
       downlinkBps: DOWNLINK_BANDWIDTH,
       latencyMs: LATENCY_MS,
       jitterMs: JITTER_MS,
       lossRate: LOSS_RATE,
-      intervalMs: INTERVAL_MS,
       seed: SEED,
-      convergenceMs: Math.round(doneAt),
-      collectorGatheredMs: Math.round(collectorDoneAt),
-      t50Ms: Math.round(milestones.t50 ?? 0),
-      t90Ms: Math.round(milestones.t90 ?? 0),
-      t99Ms: Math.round(milestones.t99 ?? 0),
-      tallyMs: Math.round(tallyMs),
-      endToEndMs: Math.round(collectorDoneAt + tallyMs),
+      meshD: MESH_D,
+      meshDLow: MESH_D_LOW,
+      meshDHigh: MESH_D_HIGH,
+      meshDLazy: MESH_D_LAZY,
+      gossipFactor: GOSSIP_FACTOR,
+      heartbeatMs: HEARTBEAT_MS,
+      meshBootstrap: MESH_BOOTSTRAP,
+      idBytes: ID_BYTES,
+      controlOverheadBytes: CONTROL_OVERHEAD_BYTES,
+      graftPruneBytes: GRAFT_PRUNE_BYTES,
+      blockHeaderBytes: BLOCK_HEADER_BYTES,
+
       encryptMs: Number(encryptMs.toFixed(2)),
       verifyMs: Number(applyMs.toFixed(3)),
       ballotBytes,
-      messages,
-      messagesDropped,
-      bytesSent,
-      avgTxBusyMsPerNode: Math.round(txBusyMs / NODES),
-      avgRxBusyMsPerNode: Math.round(rxBusyMs / NODES),
-      avgComputeBusyMsPerNode: Math.round((procBusyMs + encryptMs * NODES) / NODES),
+      collectorGatheredMs: Math.round(collectorGatheredMs),
+      tallyMs: Math.round(tallyMs),
+      endToEndMs: Math.round(collectorGatheredMs + tallyMs),
       simWallSec: Number(wallSec.toFixed(1)),
       tallyOk: true,
+
+      txConvergenceMs: Math.round(txMetrics.convergenceMs),
+      txT50Ms: Math.round(txMetrics.t50Ms),
+      txT90Ms: Math.round(txMetrics.t90Ms),
+      txT99Ms: Math.round(txMetrics.t99Ms),
+      txMessages: txMetrics.messages,
+      txMessagesDropped: txMetrics.messagesDropped,
+      txBytesSent: txMetrics.bytesSent,
+      txDuplicateBytes: txMetrics.duplicateBytes,
+      txGraftCount: txMetrics.graftCount,
+      txPruneCount: txMetrics.pruneCount,
+      txIhaveCount: txMetrics.ihaveCount,
+      txIhaveBytes: txMetrics.ihaveBytes,
+      txIwantCount: txMetrics.iwantCount,
+      txIwantBytes: txMetrics.iwantBytes,
+      txAvgMeshDegree: Number(txMetrics.avgMeshDegree.toFixed(2)),
+      txUplinkBusyMsPerNode: Math.round(txMetrics.uplinkBusyMs / NODES),
+      txDownlinkBusyMsPerNode: Math.round(txMetrics.downlinkBusyMs / NODES),
+      txQueueWaitMsPerNode: Math.round(txMetrics.queueWaitMs / NODES),
+
+      blockConvergenceMs: Math.round(blockMetrics.convergenceMs),
+      blockT50Ms: Math.round(blockMetrics.t50Ms),
+      blockT90Ms: Math.round(blockMetrics.t90Ms),
+      blockT99Ms: Math.round(blockMetrics.t99Ms),
+      blockMessages: blockMetrics.messages,
+      blockMessagesDropped: blockMetrics.messagesDropped,
+      blockBytesSent: blockMetrics.bytesSent,
+      blockDuplicateBytes: blockMetrics.duplicateBytes,
+      blockGraftCount: blockMetrics.graftCount,
+      blockPruneCount: blockMetrics.pruneCount,
+      blockIhaveCount: blockMetrics.ihaveCount,
+      blockIhaveBytes: blockMetrics.ihaveBytes,
+      blockIwantCount: blockMetrics.iwantCount,
+      blockIwantBytes: blockMetrics.iwantBytes,
+      blockAvgMeshDegree: Number(blockMetrics.avgMeshDegree.toFixed(2)),
+      blockSizeBytes: NODES * ballotBytes + BLOCK_HEADER_BYTES,
+      blockUplinkBusyMsPerNode: Math.round(blockMetrics.uplinkBusyMs / NODES),
+      blockDownlinkBusyMsPerNode: Math.round(blockMetrics.downlinkBusyMs / NODES),
+      blockQueueWaitMsPerNode: Math.round(blockMetrics.queueWaitMs / NODES),
+
+      uplinkBusyMsPerNode: Math.round((txMetrics.uplinkBusyMs + blockMetrics.uplinkBusyMs) / NODES),
+      downlinkBusyMsPerNode: Math.round((txMetrics.downlinkBusyMs + blockMetrics.downlinkBusyMs) / NODES),
     };
+
     console.log(
-      `Gossip converged: every node holds all ${NODES} ballots after ${(doneAt / 1000).toFixed(2)}s (virtual)`,
+      `Tx-gossip converged after ${(txMetrics.convergenceMs / 1000).toFixed(2)}s (virtual); ` +
+        `collector gathered all ${NODES} ballots after ${(collectorGatheredMs / 1000).toFixed(2)}s`,
     );
-    console.log(`Collector had all ballots after ${(collectorDoneAt / 1000).toFixed(2)}s (virtual)`);
+    console.log(`Block-gossip converged after ${(blockMetrics.convergenceMs / 1000).toFixed(2)}s (virtual)`);
     console.log(`Real tally on contract: ${(tallyMs / 1000).toFixed(2)}s for ${NODES} ballots`);
     console.log(
-      `End to end: ${((collectorDoneAt + tallyMs) / 1000).toFixed(2)}s; tally verified: ${expectedTally.join(",")}`,
+      `End to end: ${((collectorGatheredMs + tallyMs) / 1000).toFixed(2)}s; tally verified: ${expectedTally.join(",")}`,
     );
     console.log(
-      `  per-node average during gossip: ${result.avgComputeBusyMsPerNode}ms computing, ` +
-        `${result.avgTxBusyMsPerNode}ms transmitting, ${result.avgRxBusyMsPerNode}ms receiving`,
+      `  shared link per node: ${result.uplinkBusyMsPerNode}ms uplink busy, ${result.downlinkBusyMsPerNode}ms downlink busy ` +
+        `(tx queue-wait ${result.txQueueWaitMsPerNode}ms, block queue-wait ${result.blockQueueWaitMsPerNode}ms)`,
     );
-    console.log(`  messages: ${messages} sent, ${messagesDropped} dropped (loss rate ${LOSS_RATE})`);
     console.log(`RESULT ${JSON.stringify(result)}`);
   });
 });
