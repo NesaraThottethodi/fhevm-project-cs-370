@@ -5,7 +5,7 @@
 universe     = vanilla
 executable   = /bin/sh
 # $(Process) selects the parameter set; see the grid in run_gossip.sh.
-# 4 node counts x 3 fanouts x 2 bandwidths = 24 jobs.
+# 4 node counts x 3 bandwidths x 2 mesh degrees = 24 jobs.
 arguments    = condor/run_gossip.sh $(Process)
 initialdir   = /u/nthottet/fhevm-hardhat-template
 

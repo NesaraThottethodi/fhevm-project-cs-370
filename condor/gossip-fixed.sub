@@ -1,0 +1,25 @@
++Group = "GRAD"
++Project = "OTHER"
++ProjectDescription = "gossip protocol simulation over the GossipVoting contract (FHEVM hardhat mock), fixed node count"
+
+universe     = vanilla
+executable   = /bin/sh
+# $(Process) selects the parameter combo; node count is fixed in run_gossip_fixed.sh so every
+# row in gossip-fixed-summary.csv is comparable at one scale. 144 jobs = every combination of
+# mesh degree(2) x bandwidth(3) x downlink-ratio(2) x latency(3) x jitter(2) x loss(2), one job each.
+arguments    = condor/run_gossip_fixed.sh $(Process)
+initialdir   = /u/nthottet/fhevm-hardhat-template
+
+requirements = InMastodon
+request_cpus = 1
+request_memory = 4 GB
+
+getenv       = False
+should_transfer_files = NO
+
+output = condor/logs/gossip-fixed.$(Cluster).$(Process).out
+error  = condor/logs/gossip-fixed.$(Cluster).$(Process).err
+log    = condor/logs/gossip-fixed.log
+
+Notification = Error
+Queue 144

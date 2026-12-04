@@ -40,8 +40,20 @@ import { GossipsubParams, GossipsubTopic, Heap, rng, SharedLink } from "./utils/
  * GOSSIP_MESH_BOOTSTRAP ("grown" or "seeded"), GOSSIP_ID_BYTES/_CONTROL_OVERHEAD_BYTES/
  * _GRAFT_PRUNE_BYTES (control-message sizing), GOSSIP_BLOCK_HEADER_BYTES,
  * GOSSIP_MAX_CONNECTED_PEERS (defaults to a fully-connected overlay), GOSSIP_VERIFY_MS /
- * GOSSIP_BALLOT_BYTES (override the measured per-ballot cost/size).
+ * GOSSIP_BALLOT_BYTES (override the measured per-ballot cost/size), GOSSIP_ARRIVAL_WINDOW_MS.
  * The last line printed is "RESULT {json}" so many runs can be aggregated.
+ *
+ * GOSSIP_ARRIVAL_WINDOW_MS (default 0): spreads ballot origination uniformly over this many
+ * virtual milliseconds instead of every node originating at the exact same instant. This isn't
+ * just a performance knob -- real votes trickle in over a voting window, they don't all land in
+ * the same millisecond -- but it's also what makes large node counts tractable at all: with N
+ * simultaneous distinct messages flooding a mesh, total eager-push volume is O(N^2 * meshDegree)
+ * (every one of the N messages costs O(N * meshDegree) to disseminate on its own), and with
+ * everything originating at once essentially all of that work becomes "in flight" simultaneously,
+ * which is what exhausts memory at a few thousand nodes even though the SAME total work completes
+ * fine if spread over time. Staggering origination doesn't reduce the total work, it reduces how
+ * much of it is ever queued at once. Left at 0 (today's default), nothing about small-scale runs
+ * changes.
  */
 
 const num = (k: string, d: number) => Number(process.env[k] ?? d);
@@ -67,6 +79,7 @@ const BLOCK_HEADER_BYTES = num("GOSSIP_BLOCK_HEADER_BYTES", 500);
 const MAX_CONNECTED_PEERS = process.env.GOSSIP_MAX_CONNECTED_PEERS
   ? num("GOSSIP_MAX_CONNECTED_PEERS", NODES - 1)
   : undefined;
+const ARRIVAL_WINDOW_MS = num("GOSSIP_ARRIVAL_WINDOW_MS", 0);
 
 const COLLECTOR = 0; // node 0 is the collector/proposer
 const BLOCK_ID = 0; // single block per run; its id space is independent of the tx topic's ids
@@ -207,8 +220,10 @@ describe("Gossip simulation (gossipsub v1, two networks)", function () {
     txTopic.start(encryptMs);
     blockTopic.start(0); // block-gossip mesh stays warm from t=0, like real beacon nodes, before any block exists
 
+    const arrivalRand = rng(SEED * 83492791);
     for (let n = 0; n < NODES; n++) {
-      txTopic.originate(n, n, null, encryptMs);
+      const originMs = ARRIVAL_WINDOW_MS > 0 ? encryptMs + arrivalRand() * ARRIVAL_WINDOW_MS : encryptMs;
+      txTopic.originate(n, n, null, originMs);
     }
 
     const wallStart = performance.now();
@@ -264,6 +279,7 @@ describe("Gossip simulation (gossipsub v1, two networks)", function () {
       controlOverheadBytes: CONTROL_OVERHEAD_BYTES,
       graftPruneBytes: GRAFT_PRUNE_BYTES,
       blockHeaderBytes: BLOCK_HEADER_BYTES,
+      arrivalWindowMs: ARRIVAL_WINDOW_MS,
 
       encryptMs: Number(encryptMs.toFixed(2)),
       verifyMs: Number(applyMs.toFixed(3)),

@@ -1,0 +1,27 @@
++Group = "GRAD"
++Project = "OTHER"
++ProjectDescription = "stress test of encrypted voting smart contract at a fixed 10,000 voters (FHEVM hardhat mock)"
+
+universe     = vanilla
+executable   = /bin/sh
+# Every job is 10,000 voters (see run_stress_10k.sh); 10 repeats for an averaged data point.
+# Writes to the SAME condor/logs/stress.*.out prefix as stress.sub, so `npx hardhat
+# stress:aggregate` folds these into the existing voters=10000 group alongside that sweep's
+# single sample -- no new aggregator code or output files needed.
+arguments    = condor/run_stress_10k.sh $(Process)
+initialdir   = /u/nthottet/fhevm-hardhat-template
+
+requirements = InMastodon
+request_cpus = 1
+request_memory = 4 GB
+
+getenv       = False
+should_transfer_files = NO
+
+output = condor/logs/stress.$(Cluster).$(Process).out
+error  = condor/logs/stress.$(Cluster).$(Process).err
+log    = condor/logs/stress-10k.log
+
+# Only email on errors.
+Notification = Error
+Queue 10

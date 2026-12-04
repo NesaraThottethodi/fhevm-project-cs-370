@@ -248,12 +248,19 @@ export interface TopicMetrics {
 
 export class GossipsubTopic<Meta = unknown> {
   private mesh: Set<number>[];
-  private has: Set<number>[];
+  // Bitmap, not Set<number>: every node eventually holds every id on the tx topic, so this is
+  // O(nodeCount * totalIds) entries total -- at 10k nodes that's 10^8 entries, which a Set (tens
+  // of bytes of hash-table overhead per entry) blows through available heap on; a Uint8Array is
+  // 1 byte per entry and was exactly how the original push-pull sim avoided this.
+  private has: Uint8Array[];
   // Ids received since this node's last heartbeat -- what gets IHAVE'd, then cleared. Bounds
   // IHAVE size to "how much is new this heartbeat" instead of growing with everything ever held,
   // matching the real protocol's bounded mcache (we use a single-window approximation since this
-  // is a one-shot dissemination run, not a continuously running node -- see the file header).
-  private recent: Set<number>[];
+  // is a one-shot dissemination run, not a continuously running node -- see the file header). A
+  // plain array, not a Set: `ingest` only ever appends an id here once (it bails out via the
+  // `has` check before a second arrival could re-add it), so there's nothing to deduplicate, and
+  // arrays are far cheaper than Sets for the same worst-case-sized burst right after origination.
+  private recent: number[][];
   private meta = new Map<number, Meta>();
   private procFree: number[];
   private connectedPool: number[][];
@@ -278,8 +285,8 @@ export class GossipsubTopic<Meta = unknown> {
   constructor(private config: GossipsubTopicConfig<Meta>) {
     const n = config.nodeCount;
     this.mesh = Array.from({ length: n }, () => new Set<number>());
-    this.has = Array.from({ length: n }, () => new Set<number>());
-    this.recent = Array.from({ length: n }, () => new Set<number>());
+    this.has = Array.from({ length: n }, () => new Uint8Array(config.totalIds));
+    this.recent = Array.from({ length: n }, () => []);
     this.procFree = new Array(n).fill(0);
     this.holdCount = new Array(n).fill(0);
     this.convergedAt = new Array(n).fill(-1);
@@ -369,8 +376,8 @@ export class GossipsubTopic<Meta = unknown> {
       eligible.length,
       Math.max(params.dLazy, Math.ceil(params.gossipFactor * eligible.length)),
     );
-    const ids = Array.from(this.recent[node]);
-    this.recent[node].clear(); // this heartbeat's window closes regardless of whether anything was sent
+    const ids = this.recent[node];
+    this.recent[node] = []; // this heartbeat's window closes regardless of whether anything was sent
     if (ids.length > 0 && lazyCount > 0) {
       const bytes = params.controlOverheadBytes + ids.length * params.idBytes;
       for (const p of pickDistinct(this.config.meshRng, eligible, lazyCount)) {
@@ -389,7 +396,7 @@ export class GossipsubTopic<Meta = unknown> {
   }
 
   private onIhave(receiver: number, sender: number, ids: number[], t: number) {
-    const missing = ids.filter((id) => !this.has[receiver].has(id));
+    const missing = ids.filter((id) => !this.has[receiver][id]);
     if (missing.length === 0) return;
     const bytes = this.config.params.controlOverheadBytes + missing.length * this.config.params.idBytes;
     this.acc.iwantCount++;
@@ -401,7 +408,7 @@ export class GossipsubTopic<Meta = unknown> {
   }
 
   private onIwant(fulfiller: number, requester: number, ids: number[], t: number) {
-    const owned = ids.filter((id) => this.has[fulfiller].has(id));
+    const owned = ids.filter((id) => this.has[fulfiller][id]);
     if (owned.length === 0) return;
     let bytes = 0;
     for (const id of owned) bytes += this.config.messageBytes(id, this.meta.get(id) as Meta);
@@ -425,7 +432,7 @@ export class GossipsubTopic<Meta = unknown> {
   }
 
   private ingest(node: number, id: number, arrivalMs: number, fromPeer: number | null, bytes: number) {
-    if (this.has[node].has(id)) {
+    if (this.has[node][id]) {
       // Duplicate: the bytes were still really received (a node can't know it's a dupe before
       // receiving and checking it), just no further action -- the real wasted bandwidth is
       // tracked rather than silently discarded.
@@ -438,8 +445,8 @@ export class GossipsubTopic<Meta = unknown> {
     this.procFree[node] = start + cost;
 
     this.config.heap.push(this.procFree[node], () => {
-      this.has[node].add(id);
-      this.recent[node].add(id);
+      this.has[node][id] = 1;
+      this.recent[node].push(id);
       this.holdCount[node]++;
       this.config.onFirstDelivered?.(node, id, this.procFree[node]);
 

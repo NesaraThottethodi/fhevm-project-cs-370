@@ -4,10 +4,9 @@
 
 universe     = vanilla
 executable   = /bin/sh
-# Voters PER JOB. Total voters = this number x the Queue count at the bottom.
-# (~35 votes/s per job (7 votes/s on condor) that is roughly 10 minutes.)
-
-arguments    = condor/run_stress.sh 10000
+# $(Process) picks the voter count directly (see run_stress.sh): 100 jobs, each a distinct
+# voter count (100, 200, ..., 10000), so stress-summary.csv gets 100 rows, one per job.
+arguments    = condor/run_stress.sh $(Process)
 initialdir   = /u/nthottet/fhevm-hardhat-template
 
 requirements = InMastodon
