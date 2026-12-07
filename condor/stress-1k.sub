@@ -24,4 +24,4 @@ log    = condor/logs/stress-1k.log
 
 # Only email on errors.
 Notification = Error
-Queue 150
+Queue 200

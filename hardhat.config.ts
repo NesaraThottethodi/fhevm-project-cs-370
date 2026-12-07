@@ -14,8 +14,11 @@ import "solidity-coverage";
 import "./tasks/accounts";
 import "./tasks/FHECounter";
 import "./tasks/gossipResults";
+import "./tasks/gossipGasResults";
 import "./tasks/gossipFixedResults";
 import "./tasks/stressResults";
+import "./tasks/stressGasResults";
+import "./tasks/plainResults";
 
 // Run 'npx hardhat vars setup' to see the list of variables that need to be set
 
@@ -36,6 +39,10 @@ const config: HardhatUserConfig = {
     currency: "USD",
     enabled: process.env.REPORT_GAS ? true : false,
     excludeContracts: [],
+    // Also report view/pure methods (getResult, getCandidates, ...), not just state-changing
+    // ones. Only takes effect together with REPORT_GAS, and these test suites are small, so the
+    // extra eth_call overhead this incurs is negligible here.
+    reportPureAndViewMethods: true,
   },
   networks: {
     hardhat: {

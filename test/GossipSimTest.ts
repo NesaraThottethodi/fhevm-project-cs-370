@@ -91,12 +91,17 @@ describe("Gossip simulation (gossipsub v1, two networks)", function () {
   it(`gossips ${NODES} signed ballots over tx-gossip + block-gossip meshes and tallies them on GossipVoting`, async function () {
     if (!fhevm.isMock) this.skip();
 
+    // Running total of real gas used across every transaction (deploy + every castBallot +
+    // endVoting), summed directly from each receipt.gasUsed.
+    let totalGasUsed = 0n;
+
     // ---- real setup: deploy, then create one real signed ballot per node ----
     const [, collectorSigner] = await ethers.getSigners();
     const factory = (await ethers.getContractFactory("GossipVoting")) as GossipVoting__factory;
     // Mined blocks advance chain time ~1s each, so size the deadline off the voter count.
     const voting = (await factory.deploy(CANDIDATES, NODES + 24 * 3600, collectorSigner.address)) as GossipVoting;
-    await voting.waitForDeployment();
+    const deployReceipt = await voting.deploymentTransaction()?.wait();
+    if (deployReceipt) totalGasUsed += deployReceipt.gasUsed;
     const contractAddress = await voting.getAddress();
 
     const pickRand = rng(SEED * 7919);
@@ -249,9 +254,11 @@ describe("Gossip simulation (gossipsub v1, two networks)", function () {
     const tallyStart = performance.now();
     for (const b of ballots) {
       const tx = await voting.connect(collectorSigner).castBallot(b.voter, b.handle, b.inputProof, b.signature);
-      await tx.wait();
+      const receipt = await tx.wait();
+      if (receipt) totalGasUsed += receipt.gasUsed;
     }
-    await (await voting.endVoting()).wait();
+    const endReceipt = await (await voting.endVoting()).wait();
+    if (endReceipt) totalGasUsed += endReceipt.gasUsed;
     const tallyMs = performance.now() - tallyStart;
 
     for (let i = 0; i < CANDIDATES.length; i++) {
@@ -289,6 +296,7 @@ describe("Gossip simulation (gossipsub v1, two networks)", function () {
       endToEndMs: Math.round(collectorGatheredMs + tallyMs),
       simWallSec: Number(wallSec.toFixed(1)),
       tallyOk: true,
+      totalGasUsed: Number(totalGasUsed),
 
       txConvergenceMs: Math.round(txMetrics.convergenceMs),
       txT50Ms: Math.round(txMetrics.t50Ms),

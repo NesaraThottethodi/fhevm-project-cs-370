@@ -1,0 +1,26 @@
++Group = "GRAD"
++Project = "OTHER"
++ProjectDescription = "stress test of a non-confidential, non-gossiped voting smart contract at a fixed 1000 voters (hardhat mock)"
+
+universe     = vanilla
+executable   = /bin/sh
+# Every job is 1000 voters (see run_plain_1k.sh) -- same node count as gossip-1k.sub/stress-1k.sub,
+# so all three simulators' results are directly comparable. 50 repeats, one row each
+# (plain:aggregate does not average).
+arguments    = condor/run_plain_1k.sh $(Process)
+initialdir   = /u/nthottet/fhevm-hardhat-template
+
+requirements = InMastodon
+request_cpus = 1
+request_memory = 4 GB
+
+getenv       = False
+should_transfer_files = NO
+
+output = condor/logs/plain.$(Cluster).$(Process).out
+error  = condor/logs/plain.$(Cluster).$(Process).err
+log    = condor/logs/plain-1k.log
+
+# Only email on errors.
+Notification = Error
+Queue 150

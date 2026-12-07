@@ -48,44 +48,19 @@ const VOTER_FUNDING = ethers.parseEther("1");
 const VOTING_DURATION = VOTER_COUNT + 24 * 3600;
 const CHECKPOINT_INTERVAL_MS = 2 * 60 * 1000;
 
-// // Manual gas instrumentation, keyed by operation name. The project's
-// // hardhat-gas-reporter (toggled via REPORT_GAS) tracks gas too, but it adds
-// // extra RPC calls per transaction and only prints a summary once the whole
-// // `hardhat test` task exits, which is too coarse and too slow across
-// // potentially a million transactions. Recording receipt.gasUsed ourselves
-// // right after each contract call is cheap and lets us report live.
-// type GasStats = { count: number; total: bigint; min: bigint; max: bigint };
-// const gasStats = new Map<string, GasStats>();
-
-// function recordGas(label: string, gasUsed: bigint) {
-//   const stats = gasStats.get(label);
-//   if (!stats) {
-//     gasStats.set(label, { count: 1, total: gasUsed, min: gasUsed, max: gasUsed });
-//     return;
-//   }
-//   stats.count += 1;
-//   stats.total += gasUsed;
-//   if (gasUsed < stats.min) stats.min = gasUsed;
-//   if (gasUsed > stats.max) stats.max = gasUsed;
-// }
-
-// function formatGasReport(): string {
-//   const lines = ["Gas usage by operation:"];
-//   for (const [label, stats] of gasStats) {
-//     const avg = stats.total / BigInt(stats.count);
-//     lines.push(`    ${label}: count=${stats.count} total=${stats.total} avg=${avg} min=${stats.min} max=${stats.max}`);
-//   }
-//   return lines.join("\n");
-// }
+// Running total of real gas used across every transaction (deploy + every vote + endVoting),
+// summed directly from each receipt.gasUsed. Simpler than a per-operation breakdown, but cheap
+// to collect live across potentially a million transactions, unlike hardhat-gas-reporter (which
+// adds overhead per transaction and only reports once the whole test run exits).
+let totalGasUsed = 0n;
 
 async function deployFixture() {
   const factory = (await ethers.getContractFactory("Voting")) as Voting__factory;
   const votingContract = (await factory.deploy(CANDIDATES, VOTING_DURATION)) as Voting;
   const votingContractAddress = await votingContract.getAddress();
 
-  // const deployTx = votingContract.deploymentTransaction();
-  // const deployReceipt = await deployTx?.wait();
-  // if (deployReceipt) recordGas("deploy", deployReceipt.gasUsed);
+  const deployReceipt = await votingContract.deploymentTransaction()?.wait();
+  if (deployReceipt) totalGasUsed += deployReceipt.gasUsed;
 
   return { votingContract, votingContractAddress };
 }
@@ -106,9 +81,8 @@ async function castVote(
     .encrypt();
 
   const tx = await votingContract.connect(voter).vote(encryptedChoice.handles[0], encryptedChoice.inputProof);
-  await tx.wait();
-  // const receipt = await tx.wait();
-  // if (receipt) recordGas("vote", receipt.gasUsed);
+  const receipt = await tx.wait();
+  if (receipt) totalGasUsed += receipt.gasUsed;
 }
 
 async function decryptResult(votingContract: Voting, candidateIndex: number): Promise<bigint> {
@@ -168,12 +142,11 @@ describe("Vote stress test", function () {
     }
 
     const endTx = await votingContract.endVoting();
-    await endTx.wait();
-    // const endReceipt = await endTx.wait();
-    // if (endReceipt) recordGas("endVoting", endReceipt.gasUsed);
+    const endReceipt = await endTx.wait();
+    if (endReceipt) totalGasUsed += endReceipt.gasUsed;
 
     console.log(`Final expected tally: ${CANDIDATES.map((name, i) => `${name}=${expectedTally[i]}`).join(", ")}`);
-    // console.log(formatGasReport());
+    console.log(`Total gas used (deploy + votes + endVoting): ${totalGasUsed}`);
 
     for (let i = 0; i < CANDIDATES.length; i++) {
       const decrypted = await decryptResult(votingContract, i);
@@ -191,6 +164,7 @@ describe("Vote stress test", function () {
       totalSec: Number(totalSec.toFixed(2)),
       tally: expectedTally,
       tallyOk: true,
+      totalGasUsed: Number(totalGasUsed),
     };
     console.log(`RESULT ${JSON.stringify(result)}`);
   });
